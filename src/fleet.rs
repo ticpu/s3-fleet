@@ -10,6 +10,9 @@
 //! A [`Snapshot`] is consumed by the commit: after a commit, or a conflict,
 //! load again, because the ETag it carried is stale.
 //!
+//! `fleet.yaml` is written public-read, which is what lets anonymous readers
+//! list hosts and export their keys.
+//!
 //! S3 failures are sorted into the [`Error`] variants a caller acts on
 //! differently: absent, forbidden, conflict, unreachable, no credentials.
 //!
@@ -24,7 +27,7 @@
 
 use crate::Error;
 use crate::doc::FleetDoc;
-use crate::s3::{Precondition, S3, S3Error};
+use crate::s3::{Acl, Precondition, S3, S3Error};
 
 /// The object holding the fleet document, at the bucket's root.
 pub const DOCUMENT_KEY: &str = "fleet.yaml";
@@ -118,6 +121,7 @@ impl Fleet {
                 DOCUMENT_KEY,
                 body,
                 CONTENT_TYPE,
+                Acl::PublicRead,
                 Some(&Precondition::IfNoneMatch),
             )
             .await
@@ -164,6 +168,7 @@ impl Fleet {
                 DOCUMENT_KEY,
                 body,
                 CONTENT_TYPE,
+                Acl::PublicRead,
                 Some(&Precondition::IfMatch(snapshot.etag)),
             )
             .await

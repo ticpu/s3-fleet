@@ -3,7 +3,7 @@
 
 mod common;
 
-use s3_fleet::s3::{Precondition, S3Error};
+use s3_fleet::s3::{Acl, Precondition, S3Error};
 
 #[tokio::test]
 async fn conditional_puts_and_anonymous_reads() {
@@ -28,6 +28,7 @@ async fn conditional_puts_and_anonymous_reads() {
             &key,
             b"one".to_vec(),
             "application/yaml",
+            Acl::PublicRead,
             Some(&Precondition::IfNoneMatch),
         )
         .await
@@ -40,6 +41,7 @@ async fn conditional_puts_and_anonymous_reads() {
             &key,
             b"dup".to_vec(),
             "application/yaml",
+            Acl::PublicRead,
             Some(&Precondition::IfNoneMatch),
         )
         .await;
@@ -65,6 +67,7 @@ async fn conditional_puts_and_anonymous_reads() {
             &key,
             b"two".to_vec(),
             "application/yaml",
+            Acl::PublicRead,
             Some(&Precondition::IfMatch(first.clone())),
         )
         .await
@@ -78,6 +81,7 @@ async fn conditional_puts_and_anonymous_reads() {
             &key,
             b"lost".to_vec(),
             "application/yaml",
+            Acl::PublicRead,
             Some(&Precondition::IfMatch(first.clone())),
         )
         .await;
@@ -149,10 +153,86 @@ async fn anonymous_write_needs_credentials() {
     };
     let err = live
         .anonymous()
-        .put_object(&live.bucket, "never", Vec::new(), "text/plain", None)
+        .put_object(
+            &live.bucket,
+            "never",
+            Vec::new(),
+            "text/plain",
+            Acl::Private,
+            None,
+        )
         .await;
     assert!(
         matches!(err, Err(S3Error::CredentialsRequired { .. })),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn private_put_is_hidden_and_overwrite_revokes_public_read() {
+    let Some(live) = common::live("private_put_is_hidden_and_overwrite_revokes_public_read") else {
+        return;
+    };
+    let s3 = live.signed();
+    let anon = live.anonymous();
+    let bucket = &live.bucket;
+    let key = format!("{}/secret.yaml", common::unique_prefix("acl"));
+    s3.create_bucket(bucket)
+        .await
+        .unwrap();
+
+    s3.put_object(
+        bucket,
+        &key,
+        b"public".to_vec(),
+        "text/plain",
+        Acl::PublicRead,
+        None,
+    )
+    .await
+    .expect("public-read PUT");
+    anon.get_object(bucket, &key)
+        .await
+        .expect("anonymous GET of a public-read object");
+
+    s3.put_object(
+        bucket,
+        &key,
+        b"private".to_vec(),
+        "text/plain",
+        Acl::Private,
+        None,
+    )
+    .await
+    .expect("private overwrite");
+    // A replica zone may serve the previous public version until sync catches
+    // up; the new private bytes must never be readable anonymously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match anon
+            .get_object(bucket, &key)
+            .await
+        {
+            Err(S3Error::Forbidden {
+                anonymous: true, ..
+            }) => break,
+            Ok(stale) if stale.body == b"public" => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "anonymous read not revoked after 60 s"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            other => panic!("private bytes or unexpected answer, anonymously: {other:?}"),
+        }
+    }
+    let read = s3
+        .get_object(bucket, &key)
+        .await
+        .expect("signed GET of a private object");
+    assert_eq!(read.body, b"private");
+
+    s3.delete_object(bucket, &key)
+        .await
+        .unwrap();
 }

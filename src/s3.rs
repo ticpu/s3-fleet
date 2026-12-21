@@ -24,8 +24,10 @@
 //!
 //! # Anonymous and signed requests
 //!
-//! Without [`Credentials`] a request goes out unsigned. Every PUT carries
-//! `x-amz-acl: public-read`, which is what lets those anonymous GETs work.
+//! Without [`Credentials`] a request goes out unsigned. The caller chooses the
+//! canned [`Acl`] of every PUT; [`Acl::Private`] is sent as
+//! `x-amz-acl: private` rather than omitted, so an object's grants never
+//! depend on the store's default.
 //!
 //! radosgw (like AWS) answers an anonymous GET of a missing key with 403, not
 //! 404, unless the caller may list the bucket. A 403 is therefore reported as
@@ -150,6 +152,26 @@ pub struct Object {
     pub body: Vec<u8>,
     /// The ETag header as received, quotes included; `None` if absent.
     pub etag: Option<String>,
+}
+
+/// The canned ACL a PUT sets on the object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Acl {
+    /// Only the bucket owner has access.
+    Private,
+    /// Anyone may read, anonymously.
+    PublicRead,
+}
+
+impl Acl {
+    /// The `x-amz-acl` value.
+    pub fn as_header(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::PublicRead => "public-read",
+        }
+    }
 }
 
 /// A condition the store checks before accepting a PUT.
@@ -395,19 +417,24 @@ impl S3 {
         }
     }
 
-    /// PUT an object, world-readable, and return the new ETag if the store
-    /// sent one. Requires credentials.
+    /// PUT an object with the canned `acl`, and return the new ETag if the
+    /// store sent one. Requires credentials.
     pub async fn put_object(
         &self,
         bucket: &str,
         key: &str,
         body: Vec<u8>,
         content_type: &str,
+        acl: Acl,
         precondition: Option<&Precondition>,
     ) -> Result<Option<String>, S3Error> {
         let url = self.url(bucket, Some(key));
         let mut headers = vec![
-            ("x-amz-acl", "public-read".to_string()),
+            (
+                "x-amz-acl",
+                acl.as_header()
+                    .to_string(),
+            ),
             ("content-type", content_type.to_string()),
         ];
         match precondition {
@@ -1266,6 +1293,7 @@ mod tests {
                 &format!("{prefix}{name}"),
                 vec![0; i + 1],
                 "application/json",
+                Acl::Private,
                 None,
             )
             .await
