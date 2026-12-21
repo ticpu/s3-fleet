@@ -13,6 +13,21 @@
 //! `fleet.yaml` is written public-read, which is what lets anonymous readers
 //! list hosts and export their keys.
 //!
+//! # Multisite
+//!
+//! On an active-active radosgw multisite endpoint, a writer that reads from a
+//! zone not yet synced and writes there gets its `If-Match` accepted, and sync
+//! then keeps the last write: the other change is lost without an error. The
+//! no-lost-change guarantee therefore holds only when every writer reaches the
+//! same zone for both the load and the commit, such as through a front that
+//! sends them all to one zone.
+//!
+//! [`Fleet::commit`] compares the zone that answered the load with the zone
+//! that took the write. When both are known and differ, the write was made and
+//! may have overwritten a concurrent change, and the commit returns
+//! [`Error::ZoneMismatch`]. It is detection after the fact, not prevention;
+//! when either zone is unknown nothing is checked.
+//!
 //! S3 failures are sorted into the [`Error`] variants a caller acts on
 //! differently: absent, forbidden, conflict, unreachable, no credentials.
 //!
@@ -27,7 +42,7 @@
 
 use crate::Error;
 use crate::doc::FleetDoc;
-use crate::s3::{Acl, Precondition, S3, S3Error};
+use crate::s3::{Acl, Precondition, S3, S3Error, same_zone};
 use tracing::debug;
 
 /// The object holding the fleet document, at the bucket's root.
@@ -41,6 +56,15 @@ pub struct Snapshot {
     /// The document as read.
     pub doc: FleetDoc,
     etag: String,
+    zone: Option<String>,
+}
+
+impl Snapshot {
+    /// The radosgw zone that answered the load, when known.
+    pub fn zone(&self) -> Option<&str> {
+        self.zone
+            .as_deref()
+    }
 }
 
 /// What [`Fleet::init`] found.
@@ -153,12 +177,20 @@ impl Fleet {
                 .clone(),
             source,
         })?;
-        debug!("fleet {}: read at ETag {etag}", self.name);
-        Ok(Snapshot { doc, etag })
+        debug!(
+            "fleet {}: read at ETag {etag} from zone {:?}",
+            self.name, object.zone
+        );
+        Ok(Snapshot {
+            doc,
+            etag,
+            zone: object.zone,
+        })
     }
 
     /// Write `doc` if the stored document is still the one `snapshot` read.
     /// Otherwise nothing is written and the error is [`Error::Conflict`].
+    /// [`Error::ZoneMismatch`] means the write was made; see the notes above.
     pub async fn commit(&self, snapshot: Snapshot, doc: &FleetDoc) -> Result<(), Error> {
         let body = doc
             .to_yaml()?
@@ -176,7 +208,13 @@ impl Fleet {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(put) => self.check_zones(
+                snapshot
+                    .zone
+                    .as_deref(),
+                put.zone
+                    .as_deref(),
+            ),
             // Deleted since it was read: still someone else's write.
             Err(e @ S3Error::NotFound { .. }) => Err(Error::Conflict {
                 fleet: self
@@ -185,6 +223,19 @@ impl Fleet {
                 source: Box::new(e),
             }),
             Err(e) => Err(self.classify(e)),
+        }
+    }
+
+    fn check_zones(&self, read: Option<&str>, write: Option<&str>) -> Result<(), Error> {
+        match (same_zone(read, write), read, write) {
+            (Some(false), Some(read), Some(write)) => Err(Error::ZoneMismatch {
+                fleet: self
+                    .name
+                    .clone(),
+                read_zone: read.to_string(),
+                write_zone: write.to_string(),
+            }),
+            _ => Ok(()),
         }
     }
 
@@ -246,6 +297,40 @@ pub(crate) fn is_valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3::Endpoint;
+    use std::time::Duration;
+
+    #[test]
+    fn a_write_on_another_zone_is_reported() {
+        let s3 = S3::new(
+            Endpoint {
+                authority: "[::1]:1".to_string(),
+                region: "r".to_string(),
+            },
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let fleet = Fleet::new("prod", s3).unwrap();
+        assert!(matches!(
+            fleet.check_zones(Some("prod2"), Some("prod3")),
+            Err(Error::ZoneMismatch { read_zone, write_zone, .. })
+                if read_zone == "prod2" && write_zone == "prod3"
+        ));
+        for (read, write) in [
+            (Some("prod2"), Some("prod2")),
+            (None, Some("prod3")),
+            (Some("prod2"), None),
+            (None, None),
+        ] {
+            assert!(
+                fleet
+                    .check_zones(read, write)
+                    .is_ok(),
+                "{read:?} {write:?}"
+            );
+        }
+    }
 
     #[test]
     fn fleet_names() {

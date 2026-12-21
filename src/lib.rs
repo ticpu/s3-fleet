@@ -96,6 +96,20 @@ pub enum Error {
         #[source]
         source: Box<S3Error>,
     },
+    /// The document was read from one radosgw zone and written to another.
+    /// The write was made, and may have overwritten a change made
+    /// concurrently on the other zone.
+    #[error(
+        "fleet {fleet}: read from zone {read_zone} but written to zone {write_zone}; the write was made and may have overwritten a concurrent change, check the fleet"
+    )]
+    ZoneMismatch {
+        /// The fleet.
+        fleet: String,
+        /// The zone that answered the load.
+        read_zone: String,
+        /// The zone that took the write.
+        write_zone: String,
+    },
     /// A write was attempted without credentials.
     #[error("fleet {fleet}: writing needs S3 credentials")]
     CredentialsRequired {

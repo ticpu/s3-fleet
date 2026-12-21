@@ -33,6 +33,7 @@ async fn conditional_puts_and_anonymous_reads() {
         )
         .await
         .expect("create with If-None-Match")
+        .etag
         .expect("PUT returns an ETag");
 
     let again = s3
@@ -72,6 +73,7 @@ async fn conditional_puts_and_anonymous_reads() {
         )
         .await
         .expect("update with the current ETag")
+        .etag
         .expect("PUT returns an ETag");
     assert_ne!(first, second);
 
@@ -253,6 +255,98 @@ async fn private_put_is_hidden_and_overwrite_revokes_public_read() {
         .await
         .expect("signed GET of a private object");
     assert_eq!(read.body, b"private");
+
+    s3.delete_object(bucket, &key)
+        .await
+        .unwrap();
+}
+
+/// Pins the radosgw request-id format the zone check reads, and the
+/// per-zone atomicity of If-Match that a single-writer front relies on. Assumes
+/// radosgw; several zones may answer behind the test endpoint, so each zone
+/// may admit one writer.
+#[tokio::test]
+async fn zone_is_reported_and_if_match_admits_one_writer_per_zone() {
+    let Some(live) = common::live("zone_is_reported_and_if_match_admits_one_writer_per_zone")
+    else {
+        return;
+    };
+    let s3 = live.signed();
+    let bucket = &live.bucket;
+    let key = format!("{}/race.yaml", common::unique_prefix("race"));
+    s3.create_bucket(bucket)
+        .await
+        .unwrap();
+    let put = s3
+        .put_object(
+            bucket,
+            &key,
+            b"initial".to_vec(),
+            "text/plain",
+            Acl::Private,
+            None,
+        )
+        .await
+        .unwrap();
+    let read = s3
+        .get_object(bucket, &key)
+        .await
+        .unwrap();
+    assert!(
+        put.zone
+            .is_some(),
+        "PUT names no zone: {put:?}"
+    );
+    assert!(
+        read.zone
+            .is_some(),
+        "GET names no zone"
+    );
+
+    let etag = read
+        .etag
+        .unwrap();
+    let mut racers = tokio::task::JoinSet::new();
+    for i in 0..20 {
+        let s3 = s3.clone();
+        let (bucket, key, etag) = (bucket.clone(), key.clone(), etag.clone());
+        racers.spawn(async move {
+            s3.put_object(
+                &bucket,
+                &key,
+                format!("{i}").into_bytes(),
+                "text/plain",
+                Acl::Private,
+                Some(&Precondition::IfMatch(etag)),
+            )
+            .await
+        });
+    }
+    let results = racers
+        .join_all()
+        .await;
+    let mut winners: Vec<&str> = Vec::new();
+    for result in &results {
+        match result {
+            Ok(put) => winners.push(
+                put.zone
+                    .as_deref()
+                    .expect("PUT names its zone"),
+            ),
+            // Refused, or a zone that has not synced the object yet.
+            Err(S3Error::PreconditionFailed { .. } | S3Error::NotFound { .. }) => {}
+            Err(e) => panic!("unexpected failure: {e:?}"),
+        }
+    }
+    assert!(!winners.is_empty(), "nobody won: {results:?}");
+    let won = winners.len();
+    winners.sort_unstable();
+    winners.dedup();
+    assert_eq!(
+        won,
+        winners.len(),
+        "two writers won on one zone: {results:?}"
+    );
 
     s3.delete_object(bucket, &key)
         .await

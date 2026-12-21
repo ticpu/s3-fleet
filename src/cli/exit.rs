@@ -25,10 +25,11 @@ pub enum Exit {
     Credentials = 6,
     KeyMismatch = 7,
     Unreachable = 8,
+    ZoneMismatch = 9,
 }
 
 impl Exit {
-    pub const ALL: [Exit; 9] = [
+    pub const ALL: [Exit; 10] = [
         Exit::Ok,
         Exit::Error,
         Exit::Usage,
@@ -38,6 +39,7 @@ impl Exit {
         Exit::Credentials,
         Exit::KeyMismatch,
         Exit::Unreachable,
+        Exit::ZoneMismatch,
     ];
 
     pub fn meaning(self) -> &'static str {
@@ -53,6 +55,9 @@ impl Exit {
             Exit::Credentials => "credentials missing or refused",
             Exit::KeyMismatch => "a host's key differs from the pinned one; add --rekey accepts it",
             Exit::Unreachable => "S3 unreachable, and no usable cache (or no --allow-stale)",
+            Exit::ZoneMismatch => {
+                "written, but to another radosgw zone than the one read; a concurrent change may be lost, check the fleet"
+            }
         }
     }
 }
@@ -142,6 +147,7 @@ fn fleet_error(e: &Error) -> Exit {
         Error::NotFound { .. } => Exit::NotFound,
         Error::Forbidden { source, .. } => s3_error(source),
         Error::Conflict { .. } => Exit::Conflict,
+        Error::ZoneMismatch { .. } => Exit::ZoneMismatch,
         Error::CredentialsRequired { .. } => Exit::Credentials,
         Error::Unreachable { .. } => Exit::Unreachable,
         Error::Change(doc) => doc_error(doc),

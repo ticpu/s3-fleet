@@ -45,6 +45,15 @@
 //! in tests/s3_live.rs fail on either mistake, a refused match or an accepted
 //! stale write.
 //!
+//! # Zones
+//!
+//! On radosgw multisite, several zones answer behind one endpoint and each
+//! accepts writes; `If-Match` serialises only writers that reach the same
+//! zone. radosgw names the answering zone as the last field of
+//! `x-amz-request-id` (`tx<id>-<time>-<instance>-<zone>`); [`Object`] and
+//! [`Put`] carry it, `None` when the id has another shape, as on AWS. This is
+//! radosgw's format, not an S3 contract; tests/s3_live.rs pins it.
+//!
 //! # ACL
 //!
 //! [`S3::get_object_acl`] returns an object's grants as typed values. A grantee
@@ -242,11 +251,30 @@ pub struct ListedObject {
 
 /// An object's content and the ETag it was read at.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Object {
     /// The object's bytes.
     pub body: Vec<u8>,
     /// The ETag header as received, quotes included; `None` if absent.
     pub etag: Option<String>,
+    /// The radosgw zone that answered; see the module notes.
+    pub zone: Option<String>,
+}
+
+/// What a PUT returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Put {
+    /// The new ETag, if the store sent one.
+    pub etag: Option<String>,
+    /// The radosgw zone that took the write; see the module notes.
+    pub zone: Option<String>,
+}
+
+/// Whether a read and the write that followed it reached the same zone;
+/// `None` when either zone is unknown.
+pub fn same_zone(read: Option<&str>, write: Option<&str>) -> Option<bool> {
+    Some(read? == write?)
 }
 
 /// The canned ACL a PUT sets on the object.
@@ -485,6 +513,7 @@ impl S3 {
             .check(Method::GET, &url, resp)
             .await?;
         let etag = etag(&resp);
+        let zone = zone(&resp);
         let body = resp
             .bytes()
             .await
@@ -496,6 +525,7 @@ impl S3 {
         Ok(Object {
             body: body.to_vec(),
             etag,
+            zone,
         })
     }
 
@@ -539,8 +569,7 @@ impl S3 {
         }
     }
 
-    /// PUT an object with the canned `acl`, and return the new ETag if the
-    /// store sent one. Requires credentials.
+    /// PUT an object with the canned `acl`. Requires credentials.
     pub async fn put_object(
         &self,
         bucket: &str,
@@ -549,7 +578,7 @@ impl S3 {
         content_type: &str,
         acl: Acl,
         precondition: Option<&Precondition>,
-    ) -> Result<Option<String>, S3Error> {
+    ) -> Result<Put, S3Error> {
         let url = self.url(bucket, Some(key));
         let mut headers = vec![
             (
@@ -575,7 +604,10 @@ impl S3 {
         let resp = self
             .check(Method::PUT, &url, resp)
             .await?;
-        Ok(etag(&resp))
+        Ok(Put {
+            etag: etag(&resp),
+            zone: zone(&resp),
+        })
     }
 
     /// Every object in `bucket` whose key starts with `prefix`, in the order
@@ -855,14 +887,7 @@ impl S3 {
         if status.is_success() {
             return Ok(resp);
         }
-        let request_id = resp
-            .headers()
-            .get("x-amz-request-id")
-            .and_then(|v| {
-                v.to_str()
-                    .ok()
-            })
-            .map(str::to_string);
+        let request_id = request_id(&resp);
         let body = match resp
             .text()
             .await
@@ -1193,6 +1218,41 @@ fn host_of(url: &reqwest::Url) -> String {
     }
 }
 
+fn request_id(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("x-amz-request-id")
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .map(str::to_string)
+}
+
+fn zone(resp: &reqwest::Response) -> Option<String> {
+    zone_of(&request_id(resp)?).map(str::to_string)
+}
+
+/// The zone in a radosgw request id, `tx<hex>-<hex>-<hex>-<zone>`; the zone
+/// name may itself contain `-`. Any other shape is `None`.
+fn zone_of(request_id: &str) -> Option<&str> {
+    let mut parts = request_id.splitn(4, '-');
+    let tx = parts.next()?;
+    let time = parts.next()?;
+    let instance = parts.next()?;
+    let zone = parts.next()?;
+    let hex = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+    };
+    (tx.strip_prefix("tx")
+        .is_some_and(hex)
+        && hex(time)
+        && hex(instance)
+        && !zone.is_empty())
+    .then_some(zone)
+}
+
 fn etag(resp: &reqwest::Response) -> Option<String> {
     resp.headers()
         .get(ETAG)
@@ -1305,6 +1365,36 @@ mod tests {
         }
         assert!(header("x-amz-date").is_some(), "{added:?}");
         assert!(header("x-amz-content-sha256").is_some(), "{added:?}");
+    }
+
+    #[test]
+    fn zone_from_request_id() {
+        for (id, zone) in [
+            (
+                "tx00000e56a3ac92ccd968e-006b299383-12305df0-prod2",
+                Some("prod2"),
+            ),
+            (
+                "tx000006987e81d8d11e584-006b299383-2828699d-prod3",
+                Some("prod3"),
+            ),
+            ("tx0a-0b-0c-us-east-1", Some("us-east-1")),
+            ("4442587FB7D0A2F9", None),
+            ("tx0a-0b-0c-", None),
+            ("tx-0b-0c-prod2", None),
+            ("rx0a-0b-0c-prod2", None),
+            ("tx0a-zz-0c-prod2", None),
+        ] {
+            assert_eq!(zone_of(id), zone, "{id}");
+        }
+    }
+
+    #[test]
+    fn zones_compare_only_when_both_known() {
+        assert_eq!(same_zone(Some("prod2"), Some("prod2")), Some(true));
+        assert_eq!(same_zone(Some("prod2"), Some("prod3")), Some(false));
+        assert_eq!(same_zone(None, Some("prod3")), None);
+        assert_eq!(same_zone(Some("prod2"), None), None);
     }
 
     #[test]

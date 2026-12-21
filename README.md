@@ -4,7 +4,7 @@ A fleet of SSH hosts kept as one YAML document in an S3 bucket: each host's pinn
 
 - Readers need only the fleet name. The S3 endpoint and bucket are found through a DNS TXT record, and the document is world-readable, so listing hosts or exporting their keys needs no credentials.
 - Host keys are pinned once, with `ssh-keyscan`, and a changed key is refused until someone says `--rekey`.
-- Every write is conditional (`If-Match` on the ETag that was read): two people editing at once never lose each other's change. The second one gets exit code 4 and reruns.
+- Every write is conditional (`If-Match` on the ETag that was read): two people editing at once never lose each other's change, provided they reach the same S3 zone. The second one gets exit code 4 and reruns. On a radosgw multisite endpoint, where every zone accepts writes, that holds only when the endpoint sends all writes, and the reads before them, to one zone; an edit that read from one zone and was written to another exits with code 9.
 - `s3-fleet ssh` and the `KnownHostsCommand` mode make ssh trust exactly the pinned keys and nothing else.
 
 ## Quick start
@@ -98,6 +98,7 @@ Exit codes:
 | 6 | credentials missing or refused |
 | 7 | a host's key differs from the pinned one; `add --rekey` accepts it |
 | 8 | S3 unreachable, and no usable cache (or no `--allow-stale`) |
+| 9 | written, but to another radosgw zone than the one read; a concurrent change may be lost, check the fleet |
 
 ### Offline and stale reads
 
