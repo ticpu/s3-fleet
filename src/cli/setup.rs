@@ -25,9 +25,10 @@ use s3_fleet::fleet::DOCUMENT_KEY;
 use s3_fleet::s3::{Credentials, S3, S3Error};
 use serde_norway::{Mapping, Value};
 
-use super::Ctx;
-use super::config;
+use s3_fleet::config;
+
 use super::exit::{Exit, Failure};
+use super::{Ctx, describe_source};
 
 pub async fn run(ctx: &Ctx, config_path: Option<&Path>) -> anyhow::Result<Exit> {
     if !io::stdin().is_terminal() {
@@ -51,7 +52,7 @@ pub async fn run(ctx: &Ctx, config_path: Option<&Path>) -> anyhow::Result<Exit> 
         target
             .endpoint
             .authority,
-        target.source
+        describe_source(&target.source)
     );
 
     eprint!("access key: ");

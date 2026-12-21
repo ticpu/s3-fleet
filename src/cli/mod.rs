@@ -1,46 +1,35 @@
 //! Command definitions, configuration layering, and the read and edit paths
 //! every command goes through.
 //!
-//! Settings resolve per field, lowest to highest: DNS discovery,
-//! `/etc/s3-fleet.yaml`, `$XDG_CONFIG_HOME/s3-fleet.yaml`, environment, flags.
-//! `--config PATH` replaces both files with that one, so a run can be isolated
-//! from the machine's. The endpoint and region resolve as a pair from the
-//! highest layer that sets an endpoint, so a file's region is never signed
-//! against DNS's endpoint. The bucket is `--bucket`, else the per-fleet
-//! record's `bucket=` when the endpoint was discovered, else the fleet name;
-//! the local cache is keyed by fleet name either way.
-//!
-//! Credentials resolve first-wins by whole keypair: the AWS environment pair,
-//! then `credentials.<fleet>` from any file, then `credentials.default`, each
-//! searched from the highest file down, so a key for this fleet beats a
-//! default key whichever file holds it. A file that holds credentials must not
-//! be group-writable or readable by others; it is refused, not warned about.
+//! Settings resolve as `s3_fleet::config` describes; the flags and their
+//! `S3_FLEET_*` variables are its overrides, and `--config PATH` is
+//! `Config::load_from`. The local cache is keyed by fleet name whatever the
+//! bucket.
 //!
 //! Every successful read from S3 refreshes the local cache. Reads fall back to
 //! the cache only when S3 is unreachable and `--allow-stale` was given; the
 //! output then says so (`source`, `age_secs`) and a warning names the age.
 
 pub mod commands;
-pub mod config;
 pub mod exit;
 pub mod man;
 pub mod setup;
 pub mod ssh;
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use clap_complete::ArgValueCandidates;
 use s3_fleet::cache::Cache;
+use s3_fleet::config::{Config, ConfigError, EndpointSource, OpenError, Overrides, Target};
 use s3_fleet::discover::DiscoverError;
-use s3_fleet::s3::S3;
 use s3_fleet::selector::Selector;
 use s3_fleet::{Error, Fleet, FleetDoc};
 use tracing::{debug, warn};
 
-use config::{Layer, Target};
 use exit::{Exit, Failure};
 
 #[derive(Parser)]
@@ -258,10 +247,8 @@ pub struct Read {
 /// The resolved global options, shared by every command.
 pub struct Ctx {
     pub fleet: String,
-    endpoint: Option<String>,
-    region: Option<String>,
-    bucket: Option<String>,
-    layers: Vec<Layer>,
+    overrides: Overrides,
+    config: Config,
     allow_stale: bool,
     timeout: Duration,
 }
@@ -273,18 +260,20 @@ impl Ctx {
             .clone()
             .ok_or_else(|| Failure::new(Exit::Usage, "no fleet: pass --fleet or set S3_FLEET"))?;
         s3_fleet::fleet::validate_fleet_name(&fleet)?;
+        let mut overrides = Overrides::default();
+        overrides.endpoint = cli
+            .endpoint
+            .clone();
+        overrides.region = cli
+            .region
+            .clone();
+        overrides.bucket = cli
+            .bucket
+            .clone();
         Ok(Self {
             fleet,
-            endpoint: cli
-                .endpoint
-                .clone(),
-            region: cli
-                .region
-                .clone(),
-            bucket: cli
-                .bucket
-                .clone(),
-            layers: config::load_layers(
+            overrides,
+            config: load_config(
                 cli.config
                     .as_deref(),
                 matches!(cli.command, Command::Setup),
@@ -299,17 +288,25 @@ impl Ctx {
     }
 
     pub async fn target(&self) -> anyhow::Result<Target> {
-        let target = config::resolve_target(
-            self.endpoint
-                .as_deref(),
-            self.region
-                .as_deref(),
-            self.bucket
-                .as_deref(),
-            &self.layers,
-            &self.fleet,
-        )
-        .await?;
+        if self
+            .overrides
+            .region
+            .is_some()
+            && self
+                .overrides
+                .endpoint
+                .is_none()
+        {
+            return Err(Failure::new(
+                Exit::Usage,
+                "--region (S3_FLEET_REGION) is only used with --endpoint (S3_FLEET_ENDPOINT)",
+            )
+            .into());
+        }
+        let target = self
+            .config
+            .target(&self.fleet, &self.overrides)
+            .await?;
         debug!(
             "endpoint {} region {} bucket {} from {}",
             target
@@ -319,22 +316,20 @@ impl Ctx {
                 .endpoint
                 .region,
             target.bucket,
-            target.source
+            describe_source(&target.source)
         );
         Ok(target)
     }
 
     /// A fleet handle; signed when credentials resolve, else anonymous.
     pub fn handle(&self, target: &Target) -> anyhow::Result<Fleet> {
-        let credentials = config::resolve_credentials(&self.layers, &self.fleet)?;
-        let s3 = S3::new(
-            target
-                .endpoint
-                .clone(),
-            credentials,
-            self.timeout,
-        )?;
-        Ok(Fleet::with_bucket(&self.fleet, &target.bucket, s3)?)
+        self.config
+            .fleet(&self.fleet, target, self.timeout)
+            .map_err(|e| match e {
+                OpenError::Config(e) => (*e).into(),
+                OpenError::S3(e) => (*e).into(),
+                OpenError::Fleet(e) => (*e).into(),
+            })
     }
 
     /// Like `handle`, but fails before any work when there are no credentials.
@@ -423,6 +418,31 @@ impl Ctx {
         if let Err(e) = stored {
             warn!("updating the local cache of fleet {}: {e:#}", self.fleet);
         }
+    }
+}
+
+/// `--config PATH` alone, else the system and user files. A missing
+/// `--config` file is an error unless creating it is the command's job
+/// (setup).
+fn load_config(explicit: Option<&Path>, creating: bool) -> Result<Config, ConfigError> {
+    let Some(path) = explicit else {
+        return Config::load();
+    };
+    match Config::load_from(path) {
+        Err(ConfigError::Read { source, .. })
+            if creating && source.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(Config::default())
+        }
+        loaded => loaded,
+    }
+}
+
+/// How `-v`, setup and `--json` name where the endpoint came from.
+pub fn describe_source(source: &EndpointSource) -> String {
+    match source {
+        EndpointSource::Override => "command line or environment".to_string(),
+        other => other.to_string(),
     }
 }
 

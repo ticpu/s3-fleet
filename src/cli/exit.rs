@@ -6,13 +6,12 @@
 //! code through `exit_code`, whose matches name every variant: a new library
 //! error does not compile until someone decides its code.
 
+use s3_fleet::config::ConfigError;
 use s3_fleet::discover::DiscoverError;
 use s3_fleet::keyscan::KeyscanError;
 use s3_fleet::s3::S3Error;
 use s3_fleet::selector::SelectorError;
 use s3_fleet::{DocError, Error};
-
-use super::config::ConfigError;
 
 /// The process exit status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,8 +123,14 @@ fn decide(cause: &(dyn std::error::Error + 'static)) -> Option<Exit> {
     }
     if let Some(e) = cause.downcast_ref::<ConfigError>() {
         return Some(match e {
-            ConfigError::Usage(_) => Exit::Usage,
-            _ => Exit::Error,
+            ConfigError::RegionWithoutEndpoint { .. } | ConfigError::PartialAwsCredentials => {
+                Exit::Usage
+            }
+            ConfigError::Dir(_)
+            | ConfigError::Read { .. }
+            | ConfigError::Parse { .. }
+            | ConfigError::Permissions { .. }
+            | ConfigError::Discover(_) => Exit::Error,
         });
     }
     None

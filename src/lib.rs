@@ -28,6 +28,7 @@
 //! goes through reqwest's async client.
 
 pub mod cache;
+pub mod config;
 pub mod discover;
 pub mod doc;
 pub mod fleet;

@@ -25,7 +25,7 @@ use serde::Serialize;
 use tokio::task::JoinSet;
 
 use super::exit::{Exit, Failure, exit_code};
-use super::{AttrCommand, Ctx, Read, Source};
+use super::{AttrCommand, Ctx, Read, Source, describe_source};
 
 /// The `--json` format version.
 const FORMAT: u32 = 1;
@@ -71,10 +71,7 @@ fn print_json<'a>(
                 .authority
                 .as_str()
         }),
-        endpoint_source: target.map(|t| {
-            t.source
-                .to_string()
-        }),
+        endpoint_source: target.map(|t| describe_source(&t.source)),
         bucket: target.map(|t| {
             t.bucket
                 .as_str()
