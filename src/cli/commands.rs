@@ -4,10 +4,8 @@
 //! once with `If-Match`: a run never leaves half its changes behind. When some
 //! hosts fail, nothing is written unless `--keep-going` was given; then the
 //! rest is committed and the exit code is 3. Each failure is printed on its
-//! own stderr line naming the host, before the summary.
-//!
-//! `add` scans every host before loading the document, so the window between
-//! load and commit, where another writer causes a conflict, stays short.
+//! own stderr line naming the host, before the summary. `add` is
+//! `s3_fleet::add::add_hosts`, which follows the same rule.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -15,14 +13,14 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use clap_complete::CompletionCandidate;
+use s3_fleet::add::{AddOptions, HostError, add_hosts};
 use s3_fleet::cache::Cache;
-use s3_fleet::doc::{Pinned, validate_host_name, validate_key_name, validate_label};
-use s3_fleet::keyscan::{KeyscanOptions, keyscan};
+use s3_fleet::doc::{validate_host_name, validate_key_name, validate_label};
+use s3_fleet::keyscan::KeyscanOptions;
 use s3_fleet::known_hosts;
 use s3_fleet::selector::Selector;
 use s3_fleet::{DocError, FleetDoc, Host, Init};
 use serde::Serialize;
-use tokio::task::JoinSet;
 
 use super::exit::{Exit, Failure, exit_code};
 use super::{AttrCommand, Ctx, Read, Source, describe_source};
@@ -185,6 +183,17 @@ fn settle(
     total: usize,
     keep_going: bool,
 ) -> anyhow::Result<Exit> {
+    let applied = failures.is_empty() || (keep_going && failures.len() < total);
+    conclude(failures, total, applied)
+}
+
+/// Prints each failure; `Err` aborts the commit when the successes are not
+/// to be applied.
+fn conclude(
+    failures: Vec<(String, anyhow::Error)>,
+    total: usize,
+    applied: bool,
+) -> anyhow::Result<Exit> {
     if failures.is_empty() {
         return Ok(Exit::Ok);
     }
@@ -193,7 +202,7 @@ fn settle(
         eprintln!("s3-fleet: {host}: {err:#}");
         codes.push(exit_code(err));
     }
-    if keep_going && failures.len() < total {
+    if applied {
         return Ok(Exit::Partial);
     }
     codes.dedup();
@@ -244,62 +253,40 @@ pub async fn add(
     let target = ctx
         .target()
         .await?;
-    ctx.writer(&target)?;
+    let fleet = ctx.writer(&target)?;
 
-    let opts = KeyscanOptions {
+    let mut opts = AddOptions::default();
+    opts.labels = labels;
+    opts.keyscan = KeyscanOptions {
         port,
         key_types: key_types.to_vec(),
         connect_timeout: ctx.timeout(),
         timeout: ctx.timeout() * 2,
     };
-    let mut scans = JoinSet::new();
-    for (i, host) in hosts
-        .iter()
-        .enumerate()
-    {
-        let host = host.clone();
-        let opts = opts.clone();
-        scans.spawn(async move {
-            let keys = keyscan(&host, &opts).await;
-            (i, host, keys)
-        });
-    }
-    let mut scanned = scans
-        .join_all()
-        .await;
-    scanned.sort_by_key(|(i, _, _)| *i);
-
-    let total = hosts.len();
-    let (exit, report) = edit(ctx, |doc| {
-        let mut failures = Vec::new();
-        let mut report: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-        for (_, host, keys) in scanned {
-            let applied = keys
-                .map_err(anyhow::Error::from)
-                .and_then(|keys| {
-                    let pinned = doc.pin_host(&host, port, keys, rekey)?;
-                    for (k, v) in &labels {
-                        doc.set_label(&host, k, v)?;
-                    }
-                    Ok(pinned)
-                });
-            match applied {
-                Ok(pinned) => report
-                    .entry(match pinned {
-                        Pinned::Added => "added",
-                        Pinned::Unchanged => "unchanged",
-                        Pinned::Replaced => "rekeyed",
-                    })
-                    .or_default()
-                    .push(host),
-                Err(e) => failures.push((host, e)),
-            }
+    opts.rekey = rekey;
+    opts.keep_going = keep_going;
+    let report = add_hosts(&fleet, hosts, &opts).await?;
+    ctx.store(&report.doc);
+    let failures = report
+        .failed
+        .into_iter()
+        .map(|(host, e)| {
+            let e = match e {
+                HostError::Keyscan(e) => anyhow::Error::from(e),
+                HostError::Doc(e) => anyhow::Error::from(e),
+            };
+            (host, e)
+        })
+        .collect();
+    let exit = conclude(failures, hosts.len(), report.applied)?;
+    for (what, names) in [
+        ("added", report.added),
+        ("rekeyed", report.rekeyed),
+        ("unchanged", report.unchanged),
+    ] {
+        if !names.is_empty() {
+            eprintln!("s3-fleet: {what}: {}", names.join(" "));
         }
-        Ok((settle(failures, total, keep_going)?, report))
-    })
-    .await?;
-    for (what, names) in report {
-        eprintln!("s3-fleet: {what}: {}", names.join(" "));
     }
     Ok(exit)
 }

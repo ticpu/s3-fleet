@@ -27,6 +27,7 @@
 //! The API is async (tokio): ssh-keyscan runs under `tokio::process`, and HTTP
 //! goes through reqwest's async client.
 
+pub mod add;
 pub mod cache;
 pub mod config;
 pub mod discover;
