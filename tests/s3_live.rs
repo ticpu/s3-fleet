@@ -3,7 +3,7 @@
 
 mod common;
 
-use s3_fleet::s3::{Acl, Precondition, S3Error};
+use s3_fleet::s3::{ALL_USERS, AUTHENTICATED_USERS, Acl, Permission, Precondition, S3Error};
 
 #[tokio::test]
 async fn conditional_puts_and_anonymous_reads() {
@@ -194,6 +194,16 @@ async fn private_put_is_hidden_and_overwrite_revokes_public_read() {
     anon.get_object(bucket, &key)
         .await
         .expect("anonymous GET of a public-read object");
+    let acl = s3
+        .get_object_acl(bucket, &key)
+        .await
+        .expect("GET ?acl");
+    assert_eq!(
+        acl.group_grants(ALL_USERS)
+            .collect::<Vec<_>>(),
+        [&Permission::Read],
+        "{acl:?}"
+    );
 
     s3.put_object(
         bucket,
@@ -225,6 +235,18 @@ async fn private_put_is_hidden_and_overwrite_revokes_public_read() {
             }
             other => panic!("private bytes or unexpected answer, anonymously: {other:?}"),
         }
+    }
+    let acl = s3
+        .get_object_acl(bucket, &key)
+        .await
+        .expect("GET ?acl");
+    for group in [ALL_USERS, AUTHENTICATED_USERS] {
+        assert_eq!(
+            acl.group_grants(group)
+                .count(),
+            0,
+            "{acl:?}"
+        );
     }
     let read = s3
         .get_object(bucket, &key)

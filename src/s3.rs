@@ -45,6 +45,13 @@
 //! in tests/s3_live.rs fail on either mistake, a refused match or an accepted
 //! stale write.
 //!
+//! # ACL
+//!
+//! [`S3::get_object_acl`] returns an object's grants as typed values. A grantee
+//! type or permission it does not know makes the whole answer
+//! [`S3Error::Malformed`]: skipping it could hide exactly the grant a caller
+//! is checking for.
+//!
 //! The endpoint is an authority (`host[:port]`, a bracketed IPv6 literal
 //! allowed) used verbatim in the URL and the signed Host header, never parsed.
 //! Requests are path-style: `https://<endpoint>/<bucket>/<key>`.
@@ -69,8 +76,8 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use quick_xml::Reader;
 use quick_xml::events::{BytesRef, Event};
+use quick_xml::{Reader, XmlVersion};
 use reqwest::header::{ETAG, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use tracing::debug;
@@ -132,6 +139,94 @@ impl fmt::Debug for Credentials {
                     .map(|_| "<redacted>"),
             )
             .finish()
+    }
+}
+
+/// The grantee URI of the group that holds every requester, anonymous ones
+/// included.
+pub const ALL_USERS: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
+
+/// The grantee URI of the group that holds every signed requester, whatever
+/// account signed.
+pub const AUTHENTICATED_USERS: &str = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers";
+
+/// An object's access control list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ObjectAcl {
+    /// The owner's canonical id.
+    pub owner: Option<String>,
+    /// Every grant, in the order the store listed them.
+    pub grants: Vec<Grant>,
+}
+
+impl ObjectAcl {
+    /// The permissions granted to the group `uri`, such as [`ALL_USERS`].
+    pub fn group_grants<'a>(&'a self, uri: &'a str) -> impl Iterator<Item = &'a Permission> {
+        self.grants
+            .iter()
+            .filter(move |g| matches!(&g.grantee, Grantee::Group { uri: u } if u == uri))
+            .map(|g| &g.permission)
+    }
+}
+
+/// One entry of an access control list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Grant {
+    /// Who is granted.
+    pub grantee: Grantee,
+    /// What they may do.
+    pub permission: Permission,
+}
+
+/// The party a [`Grant`] names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Grantee {
+    /// An account, by canonical id.
+    CanonicalUser {
+        /// The canonical id.
+        id: String,
+    },
+    /// A predefined group, such as [`ALL_USERS`].
+    Group {
+        /// The group's URI.
+        uri: String,
+    },
+    /// An account, by email address.
+    Email {
+        /// The address.
+        address: String,
+    },
+}
+
+/// What a [`Grant`] allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Permission {
+    /// Everything below.
+    FullControl,
+    /// Read the object.
+    Read,
+    /// Write the object; meaningful on buckets.
+    Write,
+    /// Read the ACL.
+    ReadAcp,
+    /// Write the ACL.
+    WriteAcp,
+}
+
+impl Permission {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "FULL_CONTROL" => Self::FullControl,
+            "READ" => Self::Read,
+            "WRITE" => Self::Write,
+            "READ_ACP" => Self::ReadAcp,
+            "WRITE_ACP" => Self::WriteAcp,
+            _ => return None,
+        })
     }
 }
 
@@ -398,6 +493,30 @@ impl S3 {
         Ok(Object {
             body: body.to_vec(),
             etag,
+        })
+    }
+
+    /// GET an object's access control list.
+    pub async fn get_object_acl(&self, bucket: &str, key: &str) -> Result<ObjectAcl, S3Error> {
+        let url = format!("{}?acl", self.url(bucket, Some(key)));
+        let resp = self
+            .send(Method::GET, &url, Vec::new(), &[])
+            .await?;
+        let resp = self
+            .check(Method::GET, &url, resp)
+            .await?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|source| S3Error::Transport {
+                method: Method::GET,
+                url: url.clone(),
+                source,
+            })?;
+        parse_acl(&body).map_err(|reason| S3Error::Malformed {
+            method: Method::GET,
+            url,
+            reason,
         })
     }
 
@@ -891,6 +1010,126 @@ fn parse_list_page(xml: &[u8]) -> Result<ListPage, String> {
     }
 }
 
+/// Reads `Owner/ID` and each `AccessControlList/Grant` of an
+/// `AccessControlPolicy`; a grant whose grantee type or permission is unknown,
+/// or that lacks its id, URI or address, is an error.
+fn parse_acl(xml: &[u8]) -> Result<ObjectAcl, String> {
+    let mut reader = Reader::from_reader(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut owner = None;
+    let mut grants = Vec::new();
+    let mut kind: Option<String> = None;
+    let mut grantee: Option<Grantee> = None;
+    let mut permission = None;
+    let mut seen_policy = false;
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| format!("XML: {e}"))?
+        {
+            Event::Start(e) => {
+                let name = e
+                    .local_name()
+                    .as_ref()
+                    .to_string();
+                match name.as_str() {
+                    "AccessControlPolicy" => seen_policy = true,
+                    "Grant" => {
+                        grantee = None;
+                        permission = None;
+                    }
+                    "Grantee" => {
+                        kind = None;
+                        for attr in e.attributes() {
+                            let attr = attr.map_err(|e| format!("XML attribute: {e}"))?;
+                            if attr
+                                .key
+                                .local_name()
+                                .as_ref()
+                                == "type"
+                            {
+                                kind = Some(
+                                    attr.normalized_value(XmlVersion::Implicit1_0)
+                                        .map_err(|e| format!("xsi:type: {e}"))?
+                                        .into_owned(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                path.push(name);
+                text.clear();
+            }
+            Event::Text(t) => text.push_str(&t.xml10_content()),
+            Event::CData(c) => text.push_str(&c),
+            Event::GeneralRef(r) => text.push(resolve_entity(&r)?),
+            Event::End(_) => {
+                let name = path
+                    .pop()
+                    .unwrap_or_default();
+                let parent = path
+                    .last()
+                    .map(String::as_str);
+                let value = std::mem::take(&mut text);
+                match (parent, name.as_str()) {
+                    (Some("Owner"), "ID") => owner = Some(value),
+                    (Some("Grantee"), field) => {
+                        let field_grantee = match (kind.as_deref(), field) {
+                            (Some("CanonicalUser"), "ID") => {
+                                Some(Grantee::CanonicalUser { id: value })
+                            }
+                            (Some("Group"), "URI") => Some(Grantee::Group { uri: value }),
+                            (Some("AmazonCustomerByEmail"), "EmailAddress") => {
+                                Some(Grantee::Email { address: value })
+                            }
+                            _ => None,
+                        };
+                        if field_grantee.is_some() {
+                            grantee = field_grantee;
+                        }
+                    }
+                    (Some("Grant"), "Grantee") => {
+                        if grantee.is_none() {
+                            return Err(match kind.as_deref() {
+                                None => "a grantee without xsi:type".to_string(),
+                                Some(k @ ("CanonicalUser" | "Group" | "AmazonCustomerByEmail")) => {
+                                    format!("a {k} grantee without its id, URI or address")
+                                }
+                                Some(k) => format!("unknown grantee type {k:?}"),
+                            });
+                        }
+                    }
+                    (Some("Grant"), "Permission") => {
+                        permission = Some(
+                            Permission::parse(value.trim())
+                                .ok_or_else(|| format!("unknown permission {value:?}"))?,
+                        );
+                    }
+                    (Some("AccessControlList"), "Grant") => {
+                        let (Some(grantee), Some(permission)) = (grantee.take(), permission.take())
+                        else {
+                            return Err("a grant without Grantee or Permission".to_string());
+                        };
+                        grants.push(Grant {
+                            grantee,
+                            permission,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !seen_policy {
+        return Err("no AccessControlPolicy".to_string());
+    }
+    Ok(ObjectAcl { owner, grants })
+}
+
 /// `&#...;` character references and XML's five predefined entities; S3
 /// sends nothing else, and anything else is refused rather than kept as text.
 fn resolve_entity(r: &BytesRef<'_>) -> Result<char, String> {
@@ -1055,6 +1294,120 @@ mod tests {
         }
         assert!(header("x-amz-date").is_some(), "{added:?}");
         assert!(header("x-amz-content-sha256").is_some(), "{added:?}");
+    }
+
+    #[test]
+    fn acl_subresource_signs() {
+        let s3 = client(true);
+        let url = format!("{}?acl", s3.url("fleet", Some("a b.yaml")));
+        s3.signature(
+            s3.credentials
+                .as_ref()
+                .unwrap(),
+            &Method::GET,
+            &url,
+            b"",
+            &[("host", "[2001:db8::1]:7480".to_string())],
+        )
+        .expect("a bare ?acl subresource signs");
+    }
+
+    fn policy(grants: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <AccessControlPolicy xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Owner><ID>fleet&amp;owner</ID><DisplayName>Fleet</DisplayName></Owner>\
+             <AccessControlList>{grants}</AccessControlList></AccessControlPolicy>"
+        )
+    }
+
+    fn grant(kind: &str, inner: &str, permission: &str) -> String {
+        format!(
+            "<Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+             xsi:type=\"{kind}\">{inner}</Grantee><Permission>{permission}</Permission></Grant>"
+        )
+    }
+
+    #[test]
+    fn acl_parses_every_grantee_kind() {
+        let xml = policy(
+            &[
+                grant(
+                    "CanonicalUser",
+                    "<ID>fleet&amp;owner</ID><DisplayName/>",
+                    "FULL_CONTROL",
+                ),
+                grant("Group", &format!("<URI>{ALL_USERS}</URI>"), "READ"),
+                grant(
+                    "AmazonCustomerByEmail",
+                    "<EmailAddress>ops@example.net</EmailAddress>",
+                    "READ_ACP",
+                ),
+            ]
+            .concat(),
+        );
+        let acl = parse_acl(xml.as_bytes()).unwrap();
+        assert_eq!(
+            acl.owner
+                .as_deref(),
+            Some("fleet&owner")
+        );
+        assert_eq!(
+            acl.grants,
+            [
+                Grant {
+                    grantee: Grantee::CanonicalUser {
+                        id: "fleet&owner".to_string()
+                    },
+                    permission: Permission::FullControl,
+                },
+                Grant {
+                    grantee: Grantee::Group {
+                        uri: ALL_USERS.to_string()
+                    },
+                    permission: Permission::Read,
+                },
+                Grant {
+                    grantee: Grantee::Email {
+                        address: "ops@example.net".to_string()
+                    },
+                    permission: Permission::ReadAcp,
+                },
+            ]
+        );
+        assert_eq!(
+            acl.group_grants(ALL_USERS)
+                .collect::<Vec<_>>(),
+            [&Permission::Read]
+        );
+        assert_eq!(
+            acl.group_grants(AUTHENTICATED_USERS)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn acl_refuses_what_it_cannot_read() {
+        for (grants, why) in [
+            (grant("Bogus", "<ID>x</ID>", "READ"), "unknown grantee type"),
+            (grant("Group", "<URI>u</URI>", "LIST"), "unknown permission"),
+            (grant("Group", "<ID>x</ID>", "READ"), "group without URI"),
+            (
+                "<Grant><Grantee><ID>x</ID></Grantee><Permission>READ</Permission></Grant>"
+                    .to_string(),
+                "no xsi:type",
+            ),
+            (
+                format!(
+                    "<Grant><Grantee xsi:type=\"Group\"><URI>{ALL_USERS}</URI></Grantee></Grant>"
+                ),
+                "no permission",
+            ),
+        ] {
+            assert!(parse_acl(policy(&grants).as_bytes()).is_err(), "{why}");
+        }
+        assert!(parse_acl(b"<Error><Code>x</Code></Error>").is_err());
     }
 
     #[test]
