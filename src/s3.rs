@@ -347,12 +347,15 @@ pub enum S3Error {
         request_id: Option<String>,
     },
     /// HTTP 412, or a 409 `ConditionalRequestConflict`: another writer won.
-    #[error("{method} {url}: precondition failed, the object changed")]
+    #[error("{method} {url}: precondition failed, the object changed{}", request(request_id.as_deref()))]
     PreconditionFailed {
         /// HTTP method.
         method: Method,
         /// Request URL.
         url: String,
+        /// The x-amz-request-id header, which on a multi-zone service also
+        /// names the zone that answered.
+        request_id: Option<String>,
     },
     /// A 2xx response whose body is not what the request returns.
     #[error("{method} {url}: unexpected response: {reason}")]
@@ -906,9 +909,17 @@ fn classify(
             body,
             request_id,
         },
-        StatusCode::PRECONDITION_FAILED => S3Error::PreconditionFailed { method, url },
+        StatusCode::PRECONDITION_FAILED => S3Error::PreconditionFailed {
+            method,
+            url,
+            request_id,
+        },
         StatusCode::CONFLICT if code.as_deref() == Some("ConditionalRequestConflict") => {
-            S3Error::PreconditionFailed { method, url }
+            S3Error::PreconditionFailed {
+                method,
+                url,
+                request_id,
+            }
         }
         status => S3Error::Status {
             method,
@@ -1429,10 +1440,20 @@ mod tests {
                 StatusCode::PRECONDITION_FAILED,
                 "",
                 false,
-                None
+                Some("tx1-2-3-prod2".to_string())
             ),
-            S3Error::PreconditionFailed { .. }
+            S3Error::PreconditionFailed { request_id: Some(id), .. } if id == "tx1-2-3-prod2"
         ));
+        let shown = classify(
+            Method::PUT,
+            url,
+            StatusCode::PRECONDITION_FAILED,
+            "",
+            false,
+            Some("tx1-2-3-prod2".to_string()),
+        )
+        .to_string();
+        assert!(shown.ends_with("[request tx1-2-3-prod2]"), "{shown}");
         assert!(matches!(
             classify(
                 Method::PUT,

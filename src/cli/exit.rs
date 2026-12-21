@@ -216,7 +216,17 @@ mod tests {
     #[test]
     fn fleet_errors_map_through_context() {
         let f = || "f".to_string();
-        assert_eq!(fleet(Error::Conflict { fleet: f() }), Exit::Conflict);
+        assert_eq!(
+            fleet(Error::Conflict {
+                fleet: f(),
+                source: Box::new(S3Error::PreconditionFailed {
+                    method: reqwest::Method::PUT,
+                    url: "u".into(),
+                    request_id: None,
+                }),
+            }),
+            Exit::Conflict
+        );
         assert_eq!(
             fleet(Error::CredentialsRequired { fleet: f() }),
             Exit::Credentials

@@ -92,6 +92,9 @@ pub enum Error {
     Conflict {
         /// The fleet.
         fleet: String,
+        /// The refused write, which carries the request id.
+        #[source]
+        source: Box<S3Error>,
     },
     /// A write was attempted without credentials.
     #[error("fleet {fleet}: writing needs S3 credentials")]

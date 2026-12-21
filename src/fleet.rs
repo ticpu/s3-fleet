@@ -28,6 +28,7 @@
 use crate::Error;
 use crate::doc::FleetDoc;
 use crate::s3::{Acl, Precondition, S3, S3Error};
+use tracing::debug;
 
 /// The object holding the fleet document, at the bucket's root.
 pub const DOCUMENT_KEY: &str = "fleet.yaml";
@@ -152,6 +153,7 @@ impl Fleet {
                 .clone(),
             source,
         })?;
+        debug!("fleet {}: read at ETag {etag}", self.name);
         Ok(Snapshot { doc, etag })
     }
 
@@ -161,6 +163,7 @@ impl Fleet {
         let body = doc
             .to_yaml()?
             .into_bytes();
+        debug!("fleet {}: writing If-Match {}", self.name, snapshot.etag);
         match self
             .s3
             .put_object(
@@ -175,10 +178,11 @@ impl Fleet {
         {
             Ok(_) => Ok(()),
             // Deleted since it was read: still someone else's write.
-            Err(S3Error::NotFound { .. }) => Err(Error::Conflict {
+            Err(e @ S3Error::NotFound { .. }) => Err(Error::Conflict {
                 fleet: self
                     .name
                     .clone(),
+                source: Box::new(e),
             }),
             Err(e) => Err(self.classify(e)),
         }
@@ -200,7 +204,10 @@ impl Fleet {
                 fleet,
                 source: Box::new(e),
             },
-            S3Error::PreconditionFailed { .. } => Error::Conflict { fleet },
+            S3Error::PreconditionFailed { .. } => Error::Conflict {
+                fleet,
+                source: Box::new(e),
+            },
             S3Error::CredentialsRequired { .. } => Error::CredentialsRequired { fleet },
             S3Error::Transport { .. } => Error::Unreachable {
                 fleet,
