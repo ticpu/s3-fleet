@@ -36,23 +36,14 @@
 //!
 //! # Preconditions
 //!
-//! [`Precondition::IfMatch`] sends the ETag with its surrounding quotes
-//! stripped, and [`Precondition::IfNoneMatch`] sends `*`. A 412 becomes
-//! [`S3Error::PreconditionFailed`]. The quotes are stripped because radosgw
-//! answers 412 to a quoted ETag that matches, so every conditional update would
-//! look like a conflict; it honours the bare value. RFC 9110 wants the quoted
-//! form, so re-check this against any other S3 implementation: the live tests
-//! in tests/s3_live.rs fail on either mistake, a refused match or an accepted
-//! stale write.
+//! [`Precondition::IfMatch`] sends the ETag and [`Precondition::IfNoneMatch`]
+//! sends `*`. A 412 becomes [`S3Error::PreconditionFailed`].
 //!
-//! # Zones
+//! # radosgw
 //!
-//! On radosgw multisite, several zones answer behind one endpoint and each
-//! accepts writes; `If-Match` serialises only writers that reach the same
-//! zone. radosgw names the answering zone as the last field of
-//! `x-amz-request-id` (`tx<id>-<time>-<instance>-<zone>`); [`Object`] and
-//! [`Put`] carry it, `None` when the id has another shape, as on AWS. This is
-//! radosgw's format, not an S3 contract; tests/s3_live.rs pins it.
+//! What this client does differently for Ceph radosgw (the If-Match form, a
+//! lost race answered with 500, TooManyBuckets for an owned bucket, the zone in
+//! the request id) is in [`crate::rgw`], with the reason for each.
 //!
 //! # ACL
 //!
@@ -89,7 +80,9 @@ use quick_xml::events::{BytesRef, Event};
 use quick_xml::{Reader, XmlVersion};
 use reqwest::header::{ETAG, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
-use tracing::debug;
+use tracing::{debug, warn};
+
+use crate::rgw;
 
 /// RFC 3986 unreserved characters pass through; `/` stays a key separator.
 const KEY_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
@@ -257,7 +250,7 @@ pub struct Object {
     pub body: Vec<u8>,
     /// The ETag header as received, quotes included; `None` if absent.
     pub etag: Option<String>,
-    /// The radosgw zone that answered; see the module notes.
+    /// The radosgw zone that answered, as [`crate::rgw`] reads it.
     pub zone: Option<String>,
 }
 
@@ -267,14 +260,8 @@ pub struct Object {
 pub struct Put {
     /// The new ETag, if the store sent one.
     pub etag: Option<String>,
-    /// The radosgw zone that took the write; see the module notes.
+    /// The radosgw zone that took the write, as [`crate::rgw`] reads it.
     pub zone: Option<String>,
-}
-
-/// Whether a read and the write that followed it reached the same zone;
-/// `None` when either zone is unknown.
-pub fn same_zone(read: Option<&str>, write: Option<&str>) -> Option<bool> {
-    Some(read? == write?)
 }
 
 /// The canned ACL a PUT sets on the object.
@@ -589,11 +576,9 @@ impl S3 {
             ("content-type", content_type.to_string()),
         ];
         match precondition {
-            Some(Precondition::IfMatch(etag)) => headers.push((
-                "if-match",
-                etag.trim_matches('"')
-                    .to_string(),
-            )),
+            Some(Precondition::IfMatch(etag)) => {
+                headers.push(("if-match", rgw::if_match_value(etag).to_string()));
+            }
             Some(Precondition::IfNoneMatch) => headers.push(("if-none-match", "*".to_string())),
             None => {}
         }
@@ -603,7 +588,8 @@ impl S3 {
             .await?;
         let resp = self
             .check(Method::PUT, &url, resp)
-            .await?;
+            .await
+            .map_err(|e| rgw::lost_if_match_race(e, precondition))?;
         Ok(Put {
             etag: etag(&resp),
             zone: zone(&resp),
@@ -709,7 +695,8 @@ impl S3 {
     /// Create a private bucket. Succeeds when the bucket exists and the
     /// caller owns it, whether or not this call created it: radosgw answers
     /// 200 for a bucket its caller already owns, AWS a 409
-    /// `BucketAlreadyOwnedByYou`. Requires credentials.
+    /// `BucketAlreadyOwnedByYou`, and radosgw at the bucket limit a
+    /// `TooManyBuckets` that [`crate::rgw`] resolves. Requires credentials.
     pub async fn create_bucket(&self, bucket: &str) -> Result<(), S3Error> {
         let url = self.url(bucket, None);
         self.require_credentials(Method::PUT, &url)?;
@@ -736,8 +723,55 @@ impl S3 {
                     bucket: bucket.to_string(),
                 })
             }
+            Err(e) if rgw::is_too_many_buckets(&e) => match self
+                .owned_buckets()
+                .await
+            {
+                Ok(owned)
+                    if owned
+                        .iter()
+                        .any(|b| b == bucket) =>
+                {
+                    Ok(())
+                }
+                Ok(_) => Err(e),
+                Err(listing) => {
+                    warn!(
+                        "{e}; listing the caller's buckets to see if it owns {bucket}: {listing}"
+                    );
+                    Err(e)
+                }
+            },
             Err(e) => Err(e),
         }
+    }
+
+    /// The names of the buckets the caller owns (ListBuckets).
+    async fn owned_buckets(&self) -> Result<Vec<String>, S3Error> {
+        let url = format!(
+            "https://{}/",
+            self.endpoint
+                .authority
+        );
+        let resp = self
+            .send(Method::GET, &url, Vec::new(), &[])
+            .await?;
+        let resp = self
+            .check(Method::GET, &url, resp)
+            .await?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|source| S3Error::Transport {
+                method: Method::GET,
+                url: url.clone(),
+                source,
+            })?;
+        parse_bucket_names(&body).map_err(|reason| S3Error::Malformed {
+            method: Method::GET,
+            url,
+            reason,
+        })
     }
 
     fn require_credentials(&self, method: Method, url: &str) -> Result<(), S3Error> {
@@ -1166,6 +1200,54 @@ fn parse_acl(xml: &[u8]) -> Result<ObjectAcl, String> {
     Ok(ObjectAcl { owner, grants })
 }
 
+/// The `Bucket/Name` entries of a ListAllMyBucketsResult.
+fn parse_bucket_names(xml: &[u8]) -> Result<Vec<String>, String> {
+    let mut reader = Reader::from_reader(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut names = Vec::new();
+    let mut seen_result = false;
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| format!("XML: {e}"))?
+        {
+            Event::Start(e) => {
+                let name = e
+                    .local_name()
+                    .as_ref()
+                    .to_string();
+                seen_result |= name == "ListAllMyBucketsResult";
+                path.push(name);
+                text.clear();
+            }
+            Event::Text(t) => text.push_str(&t.xml10_content()),
+            Event::CData(c) => text.push_str(&c),
+            Event::GeneralRef(r) => text.push(resolve_entity(&r)?),
+            Event::End(_) => {
+                let name = path
+                    .pop()
+                    .unwrap_or_default();
+                if name == "Name"
+                    && path
+                        .last()
+                        .map(String::as_str)
+                        == Some("Bucket")
+                {
+                    names.push(std::mem::take(&mut text));
+                }
+                text.clear();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !seen_result {
+        return Err("no ListAllMyBucketsResult".to_string());
+    }
+    Ok(names)
+}
+
 /// `&#...;` character references and XML's five predefined entities; S3
 /// sends nothing else, and anything else is refused rather than kept as text.
 fn resolve_entity(r: &BytesRef<'_>) -> Result<char, String> {
@@ -1229,28 +1311,7 @@ fn request_id(resp: &reqwest::Response) -> Option<String> {
 }
 
 fn zone(resp: &reqwest::Response) -> Option<String> {
-    zone_of(&request_id(resp)?).map(str::to_string)
-}
-
-/// The zone in a radosgw request id, `tx<hex>-<hex>-<hex>-<zone>`; the zone
-/// name may itself contain `-`. Any other shape is `None`.
-fn zone_of(request_id: &str) -> Option<&str> {
-    let mut parts = request_id.splitn(4, '-');
-    let tx = parts.next()?;
-    let time = parts.next()?;
-    let instance = parts.next()?;
-    let zone = parts.next()?;
-    let hex = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit())
-    };
-    (tx.strip_prefix("tx")
-        .is_some_and(hex)
-        && hex(time)
-        && hex(instance)
-        && !zone.is_empty())
-    .then_some(zone)
+    rgw::zone_of(&request_id(resp)?).map(str::to_string)
 }
 
 fn etag(resp: &reqwest::Response) -> Option<String> {
@@ -1368,33 +1429,15 @@ mod tests {
     }
 
     #[test]
-    fn zone_from_request_id() {
-        for (id, zone) in [
-            (
-                "tx00000e56a3ac92ccd968e-006b299383-12305df0-prod2",
-                Some("prod2"),
-            ),
-            (
-                "tx000006987e81d8d11e584-006b299383-2828699d-prod3",
-                Some("prod3"),
-            ),
-            ("tx0a-0b-0c-us-east-1", Some("us-east-1")),
-            ("4442587FB7D0A2F9", None),
-            ("tx0a-0b-0c-", None),
-            ("tx-0b-0c-prod2", None),
-            ("rx0a-0b-0c-prod2", None),
-            ("tx0a-zz-0c-prod2", None),
-        ] {
-            assert_eq!(zone_of(id), zone, "{id}");
-        }
-    }
-
-    #[test]
-    fn zones_compare_only_when_both_known() {
-        assert_eq!(same_zone(Some("prod2"), Some("prod2")), Some(true));
-        assert_eq!(same_zone(Some("prod2"), Some("prod3")), Some(false));
-        assert_eq!(same_zone(None, Some("prod3")), None);
-        assert_eq!(same_zone(Some("prod2"), None), None);
+    fn bucket_names_from_list_buckets() {
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Owner><ID>u</ID><DisplayName>u</DisplayName></Owner>\
+            <Buckets><Bucket><Name>a-zone-prod3</Name><CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket>\
+            <Bucket><Name>b</Name><CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket></Buckets>\
+            </ListAllMyBucketsResult>";
+        assert_eq!(parse_bucket_names(xml).unwrap(), ["a-zone-prod3", "b"]);
+        assert!(parse_bucket_names(b"<Error><Code>x</Code></Error>").is_err());
     }
 
     #[test]

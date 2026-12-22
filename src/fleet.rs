@@ -42,7 +42,8 @@
 
 use crate::Error;
 use crate::doc::FleetDoc;
-use crate::s3::{Acl, Precondition, S3, S3Error, same_zone};
+use crate::rgw::same_zone;
+use crate::s3::{Acl, Precondition, S3, S3Error};
 use tracing::debug;
 
 /// The object holding the fleet document, at the bucket's root.
